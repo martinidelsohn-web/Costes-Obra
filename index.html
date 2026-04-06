@@ -1,0 +1,562 @@
+import { useState, useRef, useCallback, useEffect } from "react";
+
+const COLORS = {
+  bg: "#0f1117", surface: "#181c27", card: "#1e2235", border: "#2a2f45",
+  accent: "#f59e0b", green: "#10b981", red: "#ef4444",
+  blue: "#3b82f6", purple: "#8b5cf6", text: "#e2e8f0", muted: "#64748b", white: "#ffffff",
+};
+
+const globalStyles = `
+  @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Syne:wght@400;600;700;800&display=swap');
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: ${COLORS.bg}; color: ${COLORS.text}; font-family: 'Syne', sans-serif; }
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: ${COLORS.surface}; }
+  ::-webkit-scrollbar-thumb { background: ${COLORS.border}; border-radius: 3px; }
+  input:focus, textarea:focus { outline: 2px solid ${COLORS.accent}; outline-offset: -2px; }
+  @keyframes fadeIn { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:translateY(0); } }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+  @keyframes spin { from{transform:rotate(0deg)} to{transform:rotate(360deg)} }
+  .fade-in { animation: fadeIn 0.3s ease forwards; }
+  .blink { animation: pulse 1.2s ease infinite; }
+  .spin { animation: spin 1s linear infinite; }
+  .drop-zone:hover { border-color: ${COLORS.accent} !important; background: ${COLORS.accent}08 !important; }
+`;
+
+const INITIAL_STATE = { contracts: [], dailyParts: [], albaran: [], certifications: [] };
+const STORAGE_KEY = "control-obra-data";
+
+function fmt(n) { return Number(n || 0).toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function uid() { return Math.random().toString(36).slice(2, 9); }
+function today() { return new Date().toISOString().slice(0, 10); }
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(",")[1]);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+// Llama al proxy Vercel en producción, o directo a Anthropic en dev (si hay key)
+async function callClaude(body) {
+  const isVercel = window.location.hostname !== 'localhost';
+  const url = isVercel ? '/api/claude' : 'https://api.anthropic.com/v1/messages';
+  const headers = { 'Content-Type': 'application/json' };
+  if (!isVercel) {
+    const key = localStorage.getItem('anthropic_key');
+    if (key) { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; }
+  }
+  const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+  return res.json();
+}
+
+async function extractWithClaude(file, docType) {
+  const base64 = await fileToBase64(file);
+  const isPDF = file.type === "application/pdf";
+  const mediaType = isPDF ? "application/pdf" : file.type;
+  const prompts = {
+    contrato: `Analiza este documento (contrato, oferta o tarifa de proveedor) y extrae los datos en JSON:\n{"tipo":"contrato","items":[{"name":"concepto","provider":"proveedor","amount":numero}]}\nDevuelve SOLO el JSON, sin texto ni backticks.`,
+    parte: `Analiza este parte de trabajo y extrae en JSON:\n{"tipo":"parte","items":[{"date":"YYYY-MM-DD","type":"personal","worker":"nombre","description":"trabajo","units":numero,"unit":"h","price":precio}]}\nFecha por defecto: ${today()}. type: "personal" o "maquinaria". SOLO JSON.`,
+    albaran: `Analiza este albarán y extrae en JSON:\n{"tipo":"albaran","items":[{"date":"YYYY-MM-DD","provider":"proveedor","material":"descripción","units":numero,"unit":"m³","price":precio_unitario}]}\nFecha por defecto: ${today()}. SOLO JSON.`,
+  };
+  const contentParts = [
+    isPDF
+      ? { type: "document", source: { type: "base64", media_type: mediaType, data: base64 } }
+      : { type: "image", source: { type: "base64", media_type: mediaType, data: base64 } },
+    { type: "text", text: prompts[docType] }
+  ];
+  const data = await callClaude({ model: "claude-sonnet-4-20250514", max_tokens: 2000, messages: [{ role: "user", content: contentParts }] });
+  const text = data.content?.map(b => b.text || "").join("") || "";
+  return JSON.parse(text.replace(/```json|```/g, "").trim());
+}
+
+// ── COMPONENTES BASE ──────────────────────────────────────────────────────────
+function Card({ children, style, ...rest }) {
+  return <div style={{ background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 12, padding: "20px 24px", ...style }} {...rest}>{children}</div>;
+}
+function Badge({ label, color }) {
+  return <span style={{ background: color + "22", color, border: `1px solid ${color}44`, borderRadius: 4, padding: "2px 8px", fontSize: 11, fontWeight: 600, fontFamily: "'IBM Plex Mono',monospace" }}>{label}</span>;
+}
+function Btn({ children, onClick, color = COLORS.accent, small, disabled, outline }) {
+  return <button onClick={onClick} disabled={disabled} style={{ background: outline ? "transparent" : color, color: outline ? color : "#000", border: `1.5px solid ${color}`, borderRadius: 8, padding: small ? "5px 12px" : "9px 18px", fontSize: small ? 12 : 14, fontWeight: 700, cursor: disabled ? "not-allowed" : "pointer", fontFamily: "'Syne',sans-serif", opacity: disabled ? 0.5 : 1, transition: "all 0.15s" }}>{children}</button>;
+}
+function Input({ label, value, onChange, type = "text", placeholder, style }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, ...style }}>
+      {label && <label style={{ fontSize: 11, color: COLORS.muted, fontWeight: 600, letterSpacing: 0.8, textTransform: "uppercase" }}>{label}</label>}
+      <input type={type} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder}
+        style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 12px", color: COLORS.text, fontSize: 14, fontFamily: "'Syne',sans-serif", width: "100%" }} />
+    </div>
+  );
+}
+function Select({ label, value, onChange, options }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+      {label && <label style={{ fontSize: 11, color: COLORS.muted, fontWeight: 600, letterSpacing: 0.8, textTransform: "uppercase" }}>{label}</label>}
+      <select value={value} onChange={e => onChange(e.target.value)} style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 12px", color: COLORS.text, fontSize: 14, fontFamily: "'Syne',sans-serif" }}>
+        {options.map(o => <option key={o.value ?? o} value={o.value ?? o}>{o.label ?? o}</option>)}
+      </select>
+    </div>
+  );
+}
+
+// ── IMPORTAR PDF/FOTO ─────────────────────────────────────────────────────────
+function CargaDocumentos({ state, setState }) {
+  const [docType, setDocType] = useState("albaran");
+  const [dragging, setDragging] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [preview, setPreview] = useState(null);
+  const [error, setError] = useState(null);
+  const inputRef = useRef();
+
+  const DOC_TYPES = [
+    { id: "albaran", label: "🧾 Albarán", desc: "Entrega de materiales", color: COLORS.purple },
+    { id: "parte", label: "👷 Parte diario", desc: "Personal o maquinaria", color: COLORS.blue },
+    { id: "contrato", label: "📋 Contrato / Tarifa", desc: "Subcontrata u oferta", color: COLORS.accent },
+  ];
+
+  const processFile = async (file) => {
+    setError(null); setLoading(true); setPreview(null);
+    try {
+      const extracted = await extractWithClaude(file, docType);
+      setPreview({ extracted });
+    } catch (e) {
+      setError("No se pudo extraer la información. Asegúrate de que el documento sea legible.");
+    } finally { setLoading(false); }
+  };
+
+  const handleDrop = useCallback((e) => {
+    e.preventDefault(); setDragging(false);
+    const file = e.dataTransfer.files[0];
+    if (file) processFile(file);
+  }, [docType]);
+
+  const confirmImport = () => {
+    if (!preview?.extracted?.items?.length) return;
+    const { items, tipo } = preview.extracted;
+    setState(s => {
+      if (tipo === "albaran") return { ...s, albaran: [...s.albaran, ...items.map(i => ({ ...i, total: Number(i.units || 0) * Number(i.price || 0), id: uid() }))] };
+      if (tipo === "parte") return { ...s, dailyParts: [...s.dailyParts, ...items.map(i => ({ ...i, total: Number(i.units || 0) * Number(i.price || 0), id: uid() }))] };
+      if (tipo === "contrato") return { ...s, contracts: [...s.contracts, ...items.map(i => ({ ...i, id: uid() }))] };
+      return s;
+    });
+    setPreview(null);
+  };
+
+  const updateItem = (idx, field, val) => setPreview(p => ({ ...p, extracted: { ...p.extracted, items: p.extracted.items.map((it, i) => i === idx ? { ...it, [field]: val } : it) } }));
+  const removeItem = (idx) => setPreview(p => ({ ...p, extracted: { ...p.extracted, items: p.extracted.items.filter((_, i) => i !== idx) } }));
+  const curType = DOC_TYPES.find(d => d.id === docType);
+
+  return (
+    <div className="fade-in">
+      <h2 style={{ fontSize: 20, fontWeight: 700, marginBottom: 6, color: COLORS.white }}>Importar PDF o Foto</h2>
+      <p style={{ color: COLORS.muted, fontSize: 13, marginBottom: 20 }}>Sube el documento y la IA extrae y estructura los datos automáticamente</p>
+      <div style={{ display: "flex", gap: 10, marginBottom: 20, flexWrap: "wrap" }}>
+        {DOC_TYPES.map(d => (
+          <button key={d.id} onClick={() => { setDocType(d.id); setPreview(null); setError(null); }}
+            style={{ flex: 1, minWidth: 140, background: docType === d.id ? d.color + "22" : COLORS.surface, border: `2px solid ${docType === d.id ? d.color : COLORS.border}`, borderRadius: 10, padding: "14px 16px", cursor: "pointer", textAlign: "left", fontFamily: "'Syne',sans-serif", transition: "all 0.15s" }}>
+            <div style={{ fontSize: 15, marginBottom: 4 }}>{d.label}</div>
+            <div style={{ fontSize: 11, color: COLORS.muted }}>{d.desc}</div>
+          </button>
+        ))}
+      </div>
+
+      {!preview && (
+        <Card className="drop-zone"
+          style={{ border: `2px dashed ${dragging ? COLORS.accent : COLORS.border}`, background: dragging ? COLORS.accent + "08" : COLORS.surface, textAlign: "center", cursor: "pointer", padding: "48px 24px", marginBottom: 16, transition: "all 0.2s" }}
+          onDragOver={e => { e.preventDefault(); setDragging(true); }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+          onClick={() => !loading && inputRef.current?.click()}>
+          <input ref={inputRef} type="file" accept=".pdf,image/*" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; if (f) processFile(f); e.target.value = ""; }} />
+          {loading ? (
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 16 }}>
+              <div className="spin" style={{ width: 40, height: 40, border: `3px solid ${COLORS.border}`, borderTopColor: COLORS.accent, borderRadius: "50%" }} />
+              <div style={{ color: COLORS.accent, fontWeight: 700, fontSize: 15 }}>Analizando con IA...</div>
+              <div style={{ color: COLORS.muted, fontSize: 12 }}>Extrayendo campos del documento</div>
+            </div>
+          ) : (
+            <>
+              <div style={{ fontSize: 48, marginBottom: 14 }}>{docType === "albaran" ? "🧾" : docType === "parte" ? "👷" : "📋"}</div>
+              <div style={{ fontWeight: 700, fontSize: 17, marginBottom: 8, color: COLORS.white }}>Arrastra aquí o toca para subir</div>
+              <div style={{ color: COLORS.muted, fontSize: 13, marginBottom: 4 }}>PDF · JPG · PNG · HEIC</div>
+              <div style={{ color: curType?.color, fontSize: 12, fontWeight: 600 }}>Modo: {curType?.label}</div>
+            </>
+          )}
+        </Card>
+      )}
+
+      {error && <div style={{ background: COLORS.red + "18", border: `1px solid ${COLORS.red}44`, borderRadius: 10, padding: "14px 18px", marginBottom: 16, color: COLORS.red, fontSize: 13 }}>⚠️ {error}</div>}
+
+      {preview?.extracted && (
+        <div className="fade-in">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16, flexWrap: "wrap", gap: 10 }}>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 15, color: COLORS.green }}>✅ {preview.extracted.items?.length} registro{preview.extracted.items?.length !== 1 ? "s" : ""} extraído{preview.extracted.items?.length !== 1 ? "s" : ""}</div>
+              <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 2 }}>Revisa y edita si es necesario antes de importar</div>
+            </div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <Btn outline color={COLORS.muted} small onClick={() => setPreview(null)}>✕ Cancelar</Btn>
+              <Btn color={COLORS.green} onClick={confirmImport}>✓ Importar {preview.extracted.items?.length}</Btn>
+            </div>
+          </div>
+          <Card style={{ overflowX: "auto" }}>
+            {preview.extracted.tipo === "albaran" && (
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, minWidth: 600 }}>
+                <thead><tr>{["Fecha","Proveedor","Material","Cant.","Ud.","P.Unit €",""].map(h=><th key={h} style={{ padding:"6px 8px",borderBottom:`1px solid ${COLORS.border}`,textAlign:"left",fontSize:10,color:COLORS.muted,fontWeight:700,letterSpacing:0.8,textTransform:"uppercase" }}>{h}</th>)}</tr></thead>
+                <tbody>{preview.extracted.items.map((item,idx)=>(
+                  <tr key={idx} style={{ borderBottom:`1px solid ${COLORS.border}22` }}>
+                    <td style={{ padding:"6px 4px" }}><Input value={item.date||today()} onChange={v=>updateItem(idx,"date",v)} type="date" /></td>
+                    <td style={{ padding:"6px 4px" }}><Input value={item.provider||""} onChange={v=>updateItem(idx,"provider",v)} placeholder="Proveedor" /></td>
+                    <td style={{ padding:"6px 4px" }}><Input value={item.material||""} onChange={v=>updateItem(idx,"material",v)} placeholder="Material" /></td>
+                    <td style={{ padding:"6px 4px",width:80 }}><Input value={item.units||""} onChange={v=>updateItem(idx,"units",v)} type="number" /></td>
+                    <td style={{ padding:"6px 4px",width:70 }}><Input value={item.unit||"m³"} onChange={v=>updateItem(idx,"unit",v)} /></td>
+                    <td style={{ padding:"6px 4px",width:100 }}><Input value={item.price||""} onChange={v=>updateItem(idx,"price",v)} type="number" /></td>
+                    <td style={{ padding:"6px 4px" }}><Btn small outline color={COLORS.red} onClick={()=>removeItem(idx)}>×</Btn></td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            )}
+            {preview.extracted.tipo === "parte" && (
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, minWidth: 640 }}>
+                <thead><tr>{["Fecha","Tipo","Trabajador","Descripción","Ud.","P.Unit €",""].map(h=><th key={h} style={{ padding:"6px 8px",borderBottom:`1px solid ${COLORS.border}`,textAlign:"left",fontSize:10,color:COLORS.muted,fontWeight:700,letterSpacing:0.8,textTransform:"uppercase" }}>{h}</th>)}</tr></thead>
+                <tbody>{preview.extracted.items.map((item,idx)=>(
+                  <tr key={idx} style={{ borderBottom:`1px solid ${COLORS.border}22` }}>
+                    <td style={{ padding:"6px 4px" }}><Input value={item.date||today()} onChange={v=>updateItem(idx,"date",v)} type="date" /></td>
+                    <td style={{ padding:"6px 4px",width:100 }}><Input value={item.type||"personal"} onChange={v=>updateItem(idx,"type",v)} /></td>
+                    <td style={{ padding:"6px 4px" }}><Input value={item.worker||""} onChange={v=>updateItem(idx,"worker",v)} placeholder="Nombre" /></td>
+                    <td style={{ padding:"6px 4px" }}><Input value={item.description||""} onChange={v=>updateItem(idx,"description",v)} placeholder="Trabajo" /></td>
+                    <td style={{ padding:"6px 4px",width:80 }}><Input value={item.units||""} onChange={v=>updateItem(idx,"units",v)} type="number" /></td>
+                    <td style={{ padding:"6px 4px",width:100 }}><Input value={item.price||""} onChange={v=>updateItem(idx,"price",v)} type="number" /></td>
+                    <td style={{ padding:"6px 4px" }}><Btn small outline color={COLORS.red} onClick={()=>removeItem(idx)}>×</Btn></td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            )}
+            {preview.extracted.tipo === "contrato" && (
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                <thead><tr>{["Concepto","Proveedor","Importe €",""].map(h=><th key={h} style={{ padding:"6px 8px",borderBottom:`1px solid ${COLORS.border}`,textAlign:"left",fontSize:10,color:COLORS.muted,fontWeight:700,letterSpacing:0.8,textTransform:"uppercase" }}>{h}</th>)}</tr></thead>
+                <tbody>{preview.extracted.items.map((item,idx)=>(
+                  <tr key={idx} style={{ borderBottom:`1px solid ${COLORS.border}22` }}>
+                    <td style={{ padding:"6px 4px" }}><Input value={item.name||""} onChange={v=>updateItem(idx,"name",v)} placeholder="Concepto" /></td>
+                    <td style={{ padding:"6px 4px" }}><Input value={item.provider||""} onChange={v=>updateItem(idx,"provider",v)} placeholder="Proveedor" /></td>
+                    <td style={{ padding:"6px 4px",width:140 }}><Input value={item.amount||""} onChange={v=>updateItem(idx,"amount",v)} type="number" /></td>
+                    <td style={{ padding:"6px 4px" }}><Btn small outline color={COLORS.red} onClick={()=>removeItem(idx)}>×</Btn></td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            )}
+            <div style={{ textAlign:"right",color:COLORS.accent,fontWeight:700,fontFamily:"'IBM Plex Mono',monospace",marginTop:12,fontSize:15 }}>
+              Total: €{fmt(
+                preview.extracted.tipo==="contrato"
+                  ? preview.extracted.items.reduce((s,i)=>s+Number(i.amount||0),0)
+                  : preview.extracted.items.reduce((s,i)=>s+Number(i.units||0)*Number(i.price||0),0)
+              )}
+            </div>
+          </Card>
+        </div>
+      )}
+
+      <div style={{ marginTop: 28 }}>
+        <div style={{ fontSize: 12, fontWeight: 700, color: COLORS.muted, letterSpacing: 1, textTransform: "uppercase", marginBottom: 12 }}>Datos registrados</div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))", gap: 10 }}>
+          {[
+            { label: "Albaranes", count: state.albaran.length, total: state.albaran.reduce((s,a)=>s+Number(a.total||0),0), color: COLORS.purple },
+            { label: "Partes", count: state.dailyParts.length, total: state.dailyParts.reduce((s,p)=>s+Number(p.total||0),0), color: COLORS.blue },
+            { label: "Contratos", count: state.contracts.length, total: state.contracts.reduce((s,c)=>s+Number(c.amount||0),0), color: COLORS.accent },
+          ].map(k => (
+            <div key={k.label} style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "14px 16px" }}>
+              <div style={{ fontSize: 11, color: COLORS.muted, fontWeight: 600, letterSpacing: 0.8, textTransform: "uppercase", marginBottom: 6 }}>{k.label}</div>
+              <div style={{ fontSize: 24, fontWeight: 800, color: k.color, fontFamily: "'IBM Plex Mono',monospace" }}>{k.count}</div>
+              <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 2, fontFamily: "'IBM Plex Mono',monospace" }}>€{fmt(k.total)}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── RESUMEN ───────────────────────────────────────────────────────────────────
+function ResumenGeneral({ state }) {
+  const tC = state.contracts.reduce((s,c)=>s+Number(c.amount||0),0);
+  const tP = state.dailyParts.reduce((s,p)=>s+Number(p.total||0),0);
+  const tA = state.albaran.reduce((s,a)=>s+Number(a.total||0),0);
+  const tCe = state.certifications.reduce((s,c)=>s+Number(c.amount||0),0);
+  const tE = tP + tA;
+  const dev = tC - tE;
+  const KPI = ({ label, value, color }) => (
+    <div style={{ background: COLORS.surface, borderRadius: 10, padding: "16px 18px", border: `1px solid ${COLORS.border}` }}>
+      <div style={{ fontSize: 11, color: COLORS.muted, fontWeight: 600, letterSpacing: 0.8, textTransform: "uppercase", marginBottom: 6 }}>{label}</div>
+      <div style={{ fontSize: 22, fontWeight: 800, color, fontFamily: "'IBM Plex Mono',monospace" }}>€{fmt(value)}</div>
+    </div>
+  );
+  return (
+    <div className="fade-in">
+      <h2 style={{ fontSize: 20, fontWeight: 700, marginBottom: 20, color: COLORS.white }}>Resumen General</h2>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))", gap: 12, marginBottom: 20 }}>
+        <KPI label="Contratos / PEM" value={tC} color={COLORS.accent} />
+        <KPI label="Mano de Obra" value={tP} color={COLORS.blue} />
+        <KPI label="Materiales" value={tA} color={COLORS.purple} />
+        <KPI label="Coste Total" value={tE} color={COLORS.text} />
+        <KPI label="Certificado" value={tCe} color={COLORS.green} />
+        <KPI label={dev>=0?"Margen":"Desviación"} value={Math.abs(dev)} color={dev>=0?COLORS.green:COLORS.red} />
+      </div>
+      {(state.albaran.length > 0 || state.dailyParts.length > 0) && (
+        <Card>
+          <div style={{ fontSize: 12, fontWeight: 700, color: COLORS.muted, letterSpacing: 1, textTransform: "uppercase", marginBottom: 14 }}>Últimos movimientos</div>
+          {[...state.albaran.map(a=>({...a,_t:"A"})),...state.dailyParts.map(p=>({...p,_t:"P"}))]
+            .sort((a,b)=>(b.date||"").localeCompare(a.date||"")).slice(0,8).map((r,i)=>(
+            <div key={i} style={{ display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 0",borderBottom:`1px solid ${COLORS.border}22`,fontSize:13,flexWrap:"wrap",gap:6 }}>
+              <div style={{ display:"flex",gap:8,alignItems:"center",flexWrap:"wrap" }}>
+                <Badge label={r._t==="A"?"ALBARÁN":"PARTE"} color={r._t==="A"?COLORS.purple:COLORS.blue} />
+                <span style={{ color:COLORS.muted,fontFamily:"'IBM Plex Mono',monospace",fontSize:12 }}>{r.date}</span>
+                <span>{r._t==="A"?r.material:`${r.worker} — ${r.description}`}</span>
+              </div>
+              <span style={{ color:COLORS.accent,fontWeight:700,fontFamily:"'IBM Plex Mono',monospace" }}>€{fmt(r.total)}</span>
+            </div>
+          ))}
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ── CONTRATOS ─────────────────────────────────────────────────────────────────
+function Contratos({ state, setState }) {
+  const [form, setForm] = useState({ name:"",provider:"",amount:"" });
+  const add = () => { if(!form.name||!form.provider||!form.amount) return; setState(s=>({...s,contracts:[...s.contracts,{...form,id:uid()}]})); setForm({name:"",provider:"",amount:""}); };
+  const remove = id => setState(s=>({...s,contracts:s.contracts.filter(c=>c.id!==id)}));
+  return (
+    <div className="fade-in">
+      <h2 style={{ fontSize:20,fontWeight:700,marginBottom:20,color:COLORS.white }}>Contratos y Tarifas</h2>
+      <Card style={{ marginBottom:14 }}>
+        <div style={{ display:"grid",gridTemplateColumns:"2fr 2fr 1fr",gap:10,marginBottom:10 }}>
+          <Input label="Concepto" value={form.name} onChange={v=>setForm(f=>({...f,name:v}))} placeholder="Ej: Escollera talud" />
+          <Input label="Proveedor" value={form.provider} onChange={v=>setForm(f=>({...f,provider:v}))} placeholder="Empresa S.L." />
+          <Input label="Importe €" type="number" value={form.amount} onChange={v=>setForm(f=>({...f,amount:v}))} placeholder="0.00" />
+        </div>
+        <Btn onClick={add}>+ Añadir</Btn>
+      </Card>
+      {state.contracts.length>0&&<Card style={{ overflowX:"auto" }}><table style={{ width:"100%",borderCollapse:"collapse",fontSize:13,minWidth:400 }}><thead><tr style={{ color:COLORS.muted }}>{["Concepto","Proveedor","Importe",""].map(h=><th key={h} style={{ padding:"6px 10px",borderBottom:`1px solid ${COLORS.border}`,textAlign:"left" }}>{h}</th>)}</tr></thead><tbody>{state.contracts.map(c=><tr key={c.id} style={{ borderBottom:`1px solid ${COLORS.border}22` }}><td style={{ padding:"10px",fontWeight:600 }}>{c.name}</td><td style={{ padding:"10px",color:COLORS.muted }}>{c.provider}</td><td style={{ padding:"10px",color:COLORS.accent,fontFamily:"'IBM Plex Mono',monospace",fontWeight:700 }}>€{fmt(c.amount)}</td><td style={{ padding:"10px" }}><Btn small outline color={COLORS.red} onClick={()=>remove(c.id)}>×</Btn></td></tr>)}</tbody></table></Card>}
+    </div>
+  );
+}
+
+// ── PARTES DIARIOS ────────────────────────────────────────────────────────────
+function PartesDiarios({ state, setState }) {
+  const [form, setForm] = useState({ date:today(),type:"personal",description:"",units:"",unit:"h",price:"",worker:"" });
+  const total = Number(form.units||0)*Number(form.price||0);
+  const add = () => { if(!form.description||!form.units||!form.price) return; setState(s=>({...s,dailyParts:[...s.dailyParts,{...form,total,id:uid()}]})); setForm(f=>({...f,description:"",units:"",price:"",worker:""})); };
+  const remove = id => setState(s=>({...s,dailyParts:s.dailyParts.filter(p=>p.id!==id)}));
+  const grouped = state.dailyParts.reduce((acc,p)=>{ if(!acc[p.date])acc[p.date]=[]; acc[p.date].push(p); return acc; },{});
+  return (
+    <div className="fade-in">
+      <h2 style={{ fontSize:20,fontWeight:700,marginBottom:20,color:COLORS.white }}>Partes Diarios</h2>
+      <Card style={{ marginBottom:14 }}>
+        <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10,marginBottom:10 }}>
+          <Input label="Fecha" type="date" value={form.date} onChange={v=>setForm(f=>({...f,date:v}))} />
+          <Select label="Tipo" value={form.type} onChange={v=>setForm(f=>({...f,type:v}))} options={[{value:"personal",label:"👷 Personal"},{value:"maquinaria",label:"🚛 Maquinaria"}]} />
+          <Input label="Trabajador / Máquina" value={form.worker} onChange={v=>setForm(f=>({...f,worker:v}))} placeholder="Oficial 1ª" />
+          <Input label="Descripción" value={form.description} onChange={v=>setForm(f=>({...f,description:v}))} placeholder="Trabajo realizado" />
+          <Input label="Unidades" type="number" value={form.units} onChange={v=>setForm(f=>({...f,units:v}))} />
+          <Select label="Unidad" value={form.unit} onChange={v=>setForm(f=>({...f,unit:v}))} options={["h","día","m","m²","m³","ud","kg","t"]} />
+          <Input label="Precio €/ud" type="number" value={form.price} onChange={v=>setForm(f=>({...f,price:v}))} />
+        </div>
+        <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center" }}>
+          <span style={{ color:COLORS.accent,fontWeight:700,fontFamily:"'IBM Plex Mono',monospace" }}>Total: €{fmt(total)}</span>
+          <Btn onClick={add}>+ Registrar Parte</Btn>
+        </div>
+      </Card>
+      {Object.keys(grouped).sort().reverse().map(date=>(
+        <Card key={date} style={{ marginBottom:10 }}>
+          <div style={{ display:"flex",justifyContent:"space-between",marginBottom:10 }}>
+            <span style={{ fontWeight:700,fontFamily:"'IBM Plex Mono',monospace",color:COLORS.accent }}>{date}</span>
+            <span style={{ color:COLORS.green,fontWeight:700,fontFamily:"'IBM Plex Mono',monospace" }}>€{fmt(grouped[date].reduce((s,p)=>s+Number(p.total),0))}</span>
+          </div>
+          {grouped[date].map(p=>(
+            <div key={p.id} style={{ display:"flex",justifyContent:"space-between",alignItems:"center",padding:"7px 0",borderTop:`1px solid ${COLORS.border}22`,fontSize:13,flexWrap:"wrap",gap:6 }}>
+              <div style={{ display:"flex",gap:8,alignItems:"center",flexWrap:"wrap" }}>
+                <Badge label={p.type==="personal"?"Personal":"Maquinaria"} color={p.type==="personal"?COLORS.blue:COLORS.purple} />
+                <span style={{ color:COLORS.muted }}>{p.worker}</span>
+                <span>{p.description}</span>
+                <span style={{ color:COLORS.muted,fontFamily:"'IBM Plex Mono',monospace",fontSize:12 }}>{p.units}{p.unit} × €{fmt(p.price)}</span>
+              </div>
+              <div style={{ display:"flex",gap:8,alignItems:"center" }}>
+                <span style={{ color:COLORS.accent,fontWeight:700,fontFamily:"'IBM Plex Mono',monospace" }}>€{fmt(p.total)}</span>
+                <Btn small outline color={COLORS.red} onClick={()=>remove(p.id)}>×</Btn>
+              </div>
+            </div>
+          ))}
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+// ── ALBARANES ─────────────────────────────────────────────────────────────────
+function Albaranes({ state, setState }) {
+  const [form, setForm] = useState({ date:today(),provider:"",material:"",units:"",unit:"m³",price:"" });
+  const total = Number(form.units||0)*Number(form.price||0);
+  const add = () => { if(!form.provider||!form.material||!form.units||!form.price) return; setState(s=>({...s,albaran:[...s.albaran,{...form,total,id:uid()}]})); setForm(f=>({...f,material:"",units:"",price:""})); };
+  const remove = id => setState(s=>({...s,albaran:s.albaran.filter(a=>a.id!==id)}));
+  return (
+    <div className="fade-in">
+      <h2 style={{ fontSize:20,fontWeight:700,marginBottom:20,color:COLORS.white }}>Albaranes de Material</h2>
+      <Card style={{ marginBottom:14 }}>
+        <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10,marginBottom:10 }}>
+          <Input label="Fecha" type="date" value={form.date} onChange={v=>setForm(f=>({...f,date:v}))} />
+          <Input label="Proveedor" value={form.provider} onChange={v=>setForm(f=>({...f,provider:v}))} placeholder="Proveedor S.A." />
+          <Input label="Material" value={form.material} onChange={v=>setForm(f=>({...f,material:v}))} placeholder="Ej: Escollera 200-400 kg" />
+          <Input label="Cantidad" type="number" value={form.units} onChange={v=>setForm(f=>({...f,units:v}))} />
+          <Select label="Unidad" value={form.unit} onChange={v=>setForm(f=>({...f,unit:v}))} options={["m³","m²","ml","t","kg","ud","saco","l"]} />
+          <Input label="Precio €/ud" type="number" value={form.price} onChange={v=>setForm(f=>({...f,price:v}))} />
+        </div>
+        <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center" }}>
+          <span style={{ color:COLORS.accent,fontWeight:700,fontFamily:"'IBM Plex Mono',monospace" }}>Total: €{fmt(total)}</span>
+          <Btn onClick={add}>+ Añadir Albarán</Btn>
+        </div>
+      </Card>
+      {state.albaran.length>0&&<Card style={{ overflowX:"auto" }}><table style={{ width:"100%",borderCollapse:"collapse",fontSize:13,minWidth:500 }}><thead><tr style={{ color:COLORS.muted }}>{["Fecha","Proveedor","Material","Cant.","P.Unit.","Total",""].map(h=><th key={h} style={{ padding:"6px 8px",borderBottom:`1px solid ${COLORS.border}`,textAlign:"left" }}>{h}</th>)}</tr></thead><tbody>{state.albaran.slice().reverse().map(a=><tr key={a.id} style={{ borderBottom:`1px solid ${COLORS.border}22` }}><td style={{ padding:"9px 8px",fontFamily:"'IBM Plex Mono',monospace",fontSize:12,color:COLORS.muted }}>{a.date}</td><td style={{ padding:"9px 8px" }}>{a.provider}</td><td style={{ padding:"9px 8px",fontWeight:600 }}>{a.material}</td><td style={{ padding:"9px 8px",fontFamily:"'IBM Plex Mono',monospace" }}>{a.units} {a.unit}</td><td style={{ padding:"9px 8px",fontFamily:"'IBM Plex Mono',monospace" }}>€{fmt(a.price)}</td><td style={{ padding:"9px 8px",color:COLORS.accent,fontWeight:700,fontFamily:"'IBM Plex Mono',monospace" }}>€{fmt(a.total)}</td><td style={{ padding:"9px 8px" }}><Btn small outline color={COLORS.red} onClick={()=>remove(a.id)}>×</Btn></td></tr>)}</tbody></table></Card>}
+    </div>
+  );
+}
+
+// ── CERTIFICACIONES ───────────────────────────────────────────────────────────
+function Certificaciones({ state, setState }) {
+  const months = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
+  const [form, setForm] = useState({ month:new Date().getMonth()+1,year:new Date().getFullYear(),amount:"",notes:"" });
+  const add = () => { if(!form.amount) return; setState(s=>({...s,certifications:[...s.certifications,{...form,id:uid()}]})); setForm(f=>({...f,amount:"",notes:""})); };
+  const remove = id => setState(s=>({...s,certifications:s.certifications.filter(c=>c.id!==id)}));
+  return (
+    <div className="fade-in">
+      <h2 style={{ fontSize:20,fontWeight:700,marginBottom:20,color:COLORS.white }}>Certificaciones Mensuales</h2>
+      <Card style={{ marginBottom:14 }}>
+        <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10,marginBottom:10 }}>
+          <Select label="Mes" value={form.month} onChange={v=>setForm(f=>({...f,month:Number(v)}))} options={months.map((m,i)=>({value:i+1,label:m}))} />
+          <Input label="Año" type="number" value={form.year} onChange={v=>setForm(f=>({...f,year:v}))} />
+          <Input label="Importe certificado €" type="number" value={form.amount} onChange={v=>setForm(f=>({...f,amount:v}))} placeholder="0.00" />
+          <Input label="Notas" value={form.notes} onChange={v=>setForm(f=>({...f,notes:v}))} placeholder="Opcional" />
+        </div>
+        <Btn onClick={add}>+ Añadir Certificación</Btn>
+      </Card>
+      {state.certifications.length>0&&<Card><table style={{ width:"100%",borderCollapse:"collapse",fontSize:13 }}><thead><tr style={{ color:COLORS.muted }}>{["Periodo","Importe","Notas",""].map(h=><th key={h} style={{ padding:"6px 10px",borderBottom:`1px solid ${COLORS.border}`,textAlign:"left" }}>{h}</th>)}</tr></thead><tbody>{state.certifications.map(c=><tr key={c.id} style={{ borderBottom:`1px solid ${COLORS.border}22` }}><td style={{ padding:"10px",fontFamily:"'IBM Plex Mono',monospace",fontWeight:700 }}>{months[c.month-1]} {c.year}</td><td style={{ padding:"10px",color:COLORS.green,fontWeight:700,fontFamily:"'IBM Plex Mono',monospace" }}>€{fmt(c.amount)}</td><td style={{ padding:"10px",color:COLORS.muted }}>{c.notes}</td><td style={{ padding:"10px" }}><Btn small outline color={COLORS.red} onClick={()=>remove(c.id)}>×</Btn></td></tr>)}</tbody></table></Card>}
+    </div>
+  );
+}
+
+// ── ASISTENTE IA ──────────────────────────────────────────────────────────────
+function AsisteIA({ state }) {
+  const [messages, setMessages] = useState([{ role:"assistant", content:"Hola, soy tu asistente de control de costes. Puedo analizar el estado de la obra, desviaciones, proveedores con más gasto, o cualquier duda sobre partes y albaranes. ¿En qué te ayudo?" }]);
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const endRef = useRef(null);
+
+  const buildContext = () => {
+    const tC=state.contracts.reduce((s,c)=>s+Number(c.amount||0),0);
+    const tP=state.dailyParts.reduce((s,p)=>s+Number(p.total||0),0);
+    const tA=state.albaran.reduce((s,a)=>s+Number(a.total||0),0);
+    const tCe=state.certifications.reduce((s,c)=>s+Number(c.amount||0),0);
+    return `Eres un asistente experto en control de costes de obras civiles. Datos de la obra "Estabilización Talud Celrà":\n\nCONTRATOS (€${fmt(tC)}):\n${state.contracts.map(c=>`- ${c.name} | ${c.provider} | €${fmt(c.amount)}`).join("\n")||"Sin contratos"}\n\nPARTES (€${fmt(tP)}):\n${state.dailyParts.slice(-30).map(p=>`- ${p.date}|${p.type}|${p.worker}|${p.description}|${p.units}${p.unit}×€${p.price}=€${fmt(p.total)}`).join("\n")||"Sin partes"}\n\nALBARANES (€${fmt(tA)}):\n${state.albaran.slice(-30).map(a=>`- ${a.date}|${a.provider}|${a.material}|${a.units}${a.unit}×€${a.price}=€${fmt(a.total)}`).join("\n")||"Sin albaranes"}\n\nCERTIFICACIONES (€${fmt(tCe)}):\n${state.certifications.map(c=>`- ${c.month}/${c.year}|€${fmt(c.amount)}|${c.notes}`).join("\n")||"Sin certificaciones"}\n\nRESUMEN: Contratos €${fmt(tC)} | Ejecutado €${fmt(tP+tA)} | Certificado €${fmt(tCe)} | Desviación €${fmt(tC-(tP+tA))}\n\nResponde en español, técnico y conciso.`;
+  };
+
+  const send = async () => {
+    if(!input.trim()||loading) return;
+    const userMsg = {role:"user",content:input};
+    const newMsgs = [...messages,userMsg];
+    setMessages(newMsgs); setInput(""); setLoading(true);
+    try {
+      const data = await callClaude({ model:"claude-sonnet-4-20250514", max_tokens:1000, system:buildContext(), messages:newMsgs.slice(-10).map(m=>({role:m.role,content:m.content})) });
+      setMessages(m=>[...m,{role:"assistant",content:data.content?.map(b=>b.text||"").join("")||"Error."}]);
+    } catch { setMessages(m=>[...m,{role:"assistant",content:"Error de conexión."}]); }
+    finally { setLoading(false); setTimeout(()=>endRef.current?.scrollIntoView({behavior:"smooth"}),100); }
+  };
+
+  return (
+    <div className="fade-in" style={{ display:"flex",flexDirection:"column",height:"68vh" }}>
+      <h2 style={{ fontSize:20,fontWeight:700,marginBottom:14,color:COLORS.white }}>Asistente IA</h2>
+      <div style={{ display:"flex",gap:8,flexWrap:"wrap",marginBottom:14 }}>
+        {["Estado general","¿Hay desviaciones?","Proveedor con más gasto","Partes de esta semana"].map(s=>(
+          <button key={s} onClick={()=>setInput(s)} style={{ background:COLORS.surface,border:`1px solid ${COLORS.border}`,borderRadius:20,padding:"5px 12px",color:COLORS.muted,fontSize:12,cursor:"pointer",fontFamily:"'Syne',sans-serif" }}>{s}</button>
+        ))}
+      </div>
+      <Card style={{ flex:1,overflow:"auto",marginBottom:12 }}>
+        {messages.map((m,i)=>(
+          <div key={i} className="fade-in" style={{ display:"flex",justifyContent:m.role==="user"?"flex-end":"flex-start",marginBottom:14 }}>
+            <div style={{ maxWidth:"82%",padding:"12px 16px",background:m.role==="user"?COLORS.accent+"22":COLORS.surface,border:`1px solid ${m.role==="user"?COLORS.accent+"44":COLORS.border}`,borderRadius:m.role==="user"?"16px 16px 4px 16px":"16px 16px 16px 4px",fontSize:13.5,lineHeight:1.6,whiteSpace:"pre-wrap",color:m.role==="user"?COLORS.accent:COLORS.text }}>
+              {m.role==="assistant"&&<span style={{ fontSize:10,fontWeight:700,color:COLORS.accent,letterSpacing:1,display:"block",marginBottom:4 }}>ASISTENTE</span>}
+              {m.content}
+            </div>
+          </div>
+        ))}
+        {loading&&<div style={{ display:"flex",gap:6,padding:"12px 0" }}>{[0,1,2].map(i=><div key={i} className="blink" style={{ width:8,height:8,background:COLORS.accent,borderRadius:"50%",animationDelay:`${i*0.2}s` }}/>)}</div>}
+        <div ref={endRef}/>
+      </Card>
+      <div style={{ display:"flex",gap:10 }}>
+        <input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==="Enter"&&send()} placeholder="Pregunta sobre la obra..."
+          style={{ flex:1,background:COLORS.surface,border:`1px solid ${COLORS.border}`,borderRadius:10,padding:"10px 16px",color:COLORS.text,fontSize:14,fontFamily:"'Syne',sans-serif" }} />
+        <Btn onClick={send} disabled={loading||!input.trim()}>Enviar →</Btn>
+      </div>
+    </div>
+  );
+}
+
+// ── APP ───────────────────────────────────────────────────────────────────────
+const TABS = [
+  { id:"resumen", label:"📊 Resumen", component:ResumenGeneral },
+  { id:"importar", label:"📤 Importar", component:CargaDocumentos },
+  { id:"contratos", label:"📋 Contratos", component:Contratos },
+  { id:"partes", label:"👷 Partes", component:PartesDiarios },
+  { id:"albaranes", label:"🧾 Albaranes", component:Albaranes },
+  { id:"certificaciones", label:"✅ Certif.", component:Certificaciones },
+  { id:"ia", label:"🤖 IA", component:AsisteIA },
+];
+
+export default function App() {
+  const [tab, setTab] = useState("importar");
+  const [state, setState] = useState(() => {
+    try { const saved = localStorage.getItem(STORAGE_KEY); return saved ? JSON.parse(saved) : INITIAL_STATE; }
+    catch { return INITIAL_STATE; }
+  });
+
+  // Persistir datos automáticamente
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+  }, [state]);
+
+  const ActiveTab = TABS.find(t=>t.id===tab)?.component;
+
+  return (
+    <>
+      <style>{globalStyles}</style>
+      <div style={{ minHeight:"100vh",background:COLORS.bg }}>
+        <div style={{ background:COLORS.surface,borderBottom:`1px solid ${COLORS.border}`,padding:"0 20px",position:"sticky",top:0,zIndex:100 }}>
+          <div style={{ maxWidth:1200,margin:"0 auto",display:"flex",alignItems:"center",justifyContent:"space-between",height:56 }}>
+            <div style={{ display:"flex",alignItems:"center",gap:10 }}>
+              <div style={{ width:30,height:30,background:COLORS.accent,borderRadius:7,display:"flex",alignItems:"center",justifyContent:"center",fontSize:15 }}>🏗</div>
+              <div>
+                <div style={{ fontWeight:800,fontSize:15,color:COLORS.white,lineHeight:1.2 }}>Control de Obra</div>
+                <div style={{ fontSize:10,color:COLORS.muted,fontFamily:"'IBM Plex Mono',monospace" }}>Talud · Celrà</div>
+              </div>
+            </div>
+            <div style={{ fontSize:10,color:COLORS.muted,fontFamily:"'IBM Plex Mono',monospace",display:"none" }} className="desktop-date">
+              {new Date().toLocaleDateString("es-ES",{weekday:"long",day:"numeric",month:"long"})}
+            </div>
+          </div>
+        </div>
+        <div style={{ background:COLORS.surface,borderBottom:`1px solid ${COLORS.border}`,padding:"0 20px",position:"sticky",top:56,zIndex:99 }}>
+          <div style={{ maxWidth:1200,margin:"0 auto",display:"flex",gap:0,overflowX:"auto" }}>
+            {TABS.map(t=>(
+              <button key={t.id} onClick={()=>setTab(t.id)} style={{ background:"transparent",border:"none",borderBottom:tab===t.id?`2px solid ${COLORS.accent}`:"2px solid transparent",padding:"12px 14px",color:tab===t.id?COLORS.accent:COLORS.muted,fontWeight:tab===t.id?700:400,fontSize:12,cursor:"pointer",fontFamily:"'Syne',sans-serif",whiteSpace:"nowrap",transition:"all 0.15s" }}>{t.label}</button>
+            ))}
+          </div>
+        </div>
+        <div style={{ maxWidth:1200,margin:"0 auto",padding:"24px 20px" }}>
+          {ActiveTab&&<ActiveTab state={state} setState={setState} />}
+        </div>
+      </div>
+    </>
+  );
+}
